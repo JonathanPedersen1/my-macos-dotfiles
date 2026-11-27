@@ -1,4 +1,3 @@
-cat > zsh/.zshrc <<'EOF'
 eval "$(starship init zsh)"
 eval "$(zoxide init zsh)"
 
