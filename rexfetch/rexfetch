@@ -1,0 +1,430 @@
+#!/usr/bin/env zsh
+# rexfetch — a small system info screen with a gradient logo.
+# Works on macOS and Linux. Settings live in config.zsh next to this script.
+
+zmodload zsh/datetime   # loads $EPOCHSECONDS (the current time in seconds)
+
+# ${0:A:h} = this script's path ($0), made absolute with symlinks followed (:A),
+# keeping only the folder part (:h). So the config is found even through a symlink.
+script_dir=${0:A:h}
+config_file=$script_dir/config.zsh
+
+# Defaults, used if the config leaves something out
+info_modules=(host uptime shell terminal display memory disk cpu)
+gradient=(f472b6 a78bfa 60a5fa)
+show_title=true
+reflection=true
+reflection_rows=4
+logo=('REX')
+
+if [[ -r $config_file ]]; then    # -r = file exists and is readable
+  source $config_file
+fi
+
+os=$(uname)                        # "Darwin" on the Mac, "Linux" on the Pi
+reset=$'\e[0m'                     # $'...' turns \e into a real escape character
+bold=$'\e[1m'
+dim=$'\e[2m'
+
+# ---------------------------------------------------------------------------
+# Colour helpers. These set $reply (an array) instead of printing,
+# because that's faster than capturing output with $( ).
+# ---------------------------------------------------------------------------
+
+# hex_to_rgb f472b6  ->  reply=(244 114 182)
+hex_to_rgb() {
+  local hex=$1
+  # 16#xx = read xx as a base-16 number. ${hex[1,2]} = characters 1 to 2.
+  reply=( $(( 16#${hex[1,2]} )) $(( 16#${hex[3,4]} )) $(( 16#${hex[5,6]} )) )
+}
+
+# gradient_at POS MAX  ->  reply=(r g b) for position POS out of 0..MAX
+gradient_at() {
+  local pos=$1 max=$2
+  local count=${#gradient}
+
+  if (( count == 1 || max <= 0 )); then
+    hex_to_rgb $gradient[1]
+    return
+  fi
+
+  local segments=$(( count - 1 ))
+  local scaled=$(( pos * segments * 1000 / max ))   # position in thousandths
+  local index=$(( scaled / 1000 ))                  # which pair of colours we are between
+  if (( index >= segments )); then
+    index=$(( segments - 1 ))
+  fi
+  local fraction=$(( scaled - index * 1000 ))       # 0..1000 of the way to the next colour
+
+  hex_to_rgb $gradient[index+1]
+  local r1=$reply[1] g1=$reply[2] b1=$reply[3]
+  hex_to_rgb $gradient[index+2]
+  local r2=$reply[1] g2=$reply[2] b2=$reply[3]
+
+  reply=(
+    $(( r1 + (r2 - r1) * fraction / 1000 ))
+    $(( g1 + (g2 - g1) * fraction / 1000 ))
+    $(( b1 + (b2 - b1) * fraction / 1000 ))
+  )
+}
+
+# Turns reply=(r g b) into a truecolor escape code, stored in $REPLY
+color_code() {
+  REPLY=$'\e[38;2;'"$reply[1];$reply[2];$reply[3]m"
+}
+
+# make_bar USED TOTAL  ->  10-cell gradient bar in $REPLY
+make_bar() {
+  local used=$1 total=$2
+  local bar_width=10
+  local filled=$(( used * bar_width / total ))
+  local bar="" cell
+  for (( cell = 0; cell < bar_width; cell++ )); do
+    if (( cell < filled )); then
+      gradient_at $cell $(( bar_width - 1 ))
+      color_code
+      bar+="$REPLY█"
+    else
+      bar+="$dim░"
+    fi
+  done
+  REPLY="$bar$reset"
+}
+
+# to_gib BYTES  ->  "15.2" in $REPLY  (1073741824 = bytes in 1 GiB, %.1f = one decimal)
+to_gib() {
+  printf -v REPLY "%.1f" $(( $1 / 1073741824.0 ))
+}
+
+# ---------------------------------------------------------------------------
+# Info modules. Each one sets $label and $value.
+# If a module leaves $value empty, its line is skipped (e.g. Display on the Pi).
+# To add a line: copy one of these, rename it info_<name>, add <name> to config.
+# ---------------------------------------------------------------------------
+
+info_host() {
+  label="Host"
+  if [[ $os == Darwin ]]; then
+    # ioreg lists hardware info. On Apple Silicon one line looks like:
+    #   "product-name" = <"MacBook Pro (14-inch, 2024)">
+    # -r = only matching entries, -d 1 = one level deep, -k product-name = must have that key
+    local line=$(ioreg -r -d 1 -k product-name | grep '"product-name"')
+    value=${line#*<\"}       # remove everything up to and including <"
+    value=${value%\">*}      # remove "> and everything after it
+    if [[ -z $value ]]; then
+      value=$(sysctl -n hw.model)   # fallback: model id like Mac16,8
+    fi
+  elif [[ -r /proc/device-tree/model ]]; then
+    # Raspberry Pi: e.g. "Raspberry Pi 5 Model B Rev 1.0". tr -d '\0' removes a hidden null byte.
+    value=$(tr -d '\0' < /proc/device-tree/model)
+  elif [[ -r /sys/devices/virtual/dmi/id/product_name ]]; then
+    value=$(< /sys/devices/virtual/dmi/id/product_name)   # normal PCs, e.g. the NUC
+  else
+    value=${HOST%%.*}
+  fi
+}
+
+info_display() {
+  label="Display"
+  value=""
+  if [[ $os != Darwin ]]; then
+    return                   # Pi has no screen: leave empty so the line is skipped
+  fi
+  # system_profiler lines look like:
+  #   Resolution: 3024 x 1964 Retina
+  #   UI Looks like: 1512 x 982 @ 120.00Hz
+  local key rest resolution refresh
+  system_profiler SPDisplaysDataType | while IFS=: read key rest; do
+    key=${key##* }           # keep only the last word of the key (removes indentation)
+    case $key in
+      Resolution)
+        if [[ -z $resolution ]]; then             # first screen only
+          local words=( ${=rest} )                # ${=rest} splits on spaces: 3024 x 1964 Retina
+          resolution="$words[1]x$words[3]"
+        fi
+        ;;
+      like)                                       # last word of "UI Looks like"
+        if [[ -z $refresh && $rest == *@* ]]; then
+          refresh=${rest##*@ }                    # "120.00Hz"
+          refresh=${refresh%Hz}                   # "120.00"
+          refresh=${refresh%%.*}Hz                # "120Hz"
+        fi
+        ;;
+    esac
+  done
+  value=$resolution
+  if [[ -n $refresh ]]; then
+    value="$resolution, $refresh"
+  fi
+}
+
+info_disk() {
+  label="Disk"
+  # On macOS your files live on the Data volume, not on / (which is the read-only system)
+  local disk_path=/
+  if [[ $os == Darwin ]]; then
+    disk_path=/System/Volumes/Data
+  fi
+  # df -k = disk usage in kilobytes. tail -n 1 = keep only the last line (skip the header).
+  # The line looks like: /dev/disk3s5  971350180  ...  available ...
+  local filesystem size_kb used_kb available_kb rest
+  df -k $disk_path | tail -n 1 | read filesystem size_kb used_kb available_kb rest
+  # size - available works better than "used" on Macs, where volumes share space
+  local total=$(( size_kb * 1024 ))
+  local used=$(( (size_kb - available_kb) * 1024 ))
+  make_bar $used $total
+  local bar=$REPLY
+  to_gib $used;  local used_gib=$REPLY
+  to_gib $total; local total_gib=$REPLY
+  value="$bar  ${used_gib%.*} / ${total_gib%.*} GiB"   # %.* drops decimals: 30 / 930
+}
+
+info_cpu() {
+  label="CPU"
+  local name cores
+  if [[ $os == Darwin ]]; then
+    name=$(sysctl -n machdep.cpu.brand_string)   # "Apple M4 Pro"
+    cores=$(sysctl -n hw.ncpu)                   # 14
+  else
+    # lscpu line looks like: "Model name:   Cortex-A76"
+    name=$(lscpu | grep 'Model name' | head -n 1)
+    name=${name#*:}                              # remove up to the colon
+    setopt local_options extended_glob           # needed for the # in the next pattern
+    name=${name##[[:space:]]#}                   # remove leading spaces ( # = repeated )
+    cores=$(nproc)                               # number of cores
+  fi
+  value="$name ($cores)"
+}
+
+info_shell() {
+  label="Shell"
+  value="zsh $ZSH_VERSION"
+}
+
+info_terminal() {
+  label="Terminal"
+  # Most terminals set TERM_PROGRAM. If not, fall back to TERM.
+  if [[ -n $TERM_PROGRAM ]]; then          # -n = not empty
+    value="$TERM_PROGRAM $TERM_PROGRAM_VERSION"
+  else
+    value=$TERM
+  fi
+}
+
+info_uptime() {
+  label="Uptime"
+  local seconds boot
+
+  if [[ $os == Darwin ]]; then
+    # kern.boottime looks like: { sec = 1732520000, usec = 0 } Wed Nov 25 ...
+    boot=$(sysctl -n kern.boottime)
+    boot=${boot#*sec = }       # remove everything up to and including "sec = "
+    boot=${boot%%,*}           # remove everything from the first comma
+    seconds=$(( EPOCHSECONDS - boot ))
+  else
+    # /proc/uptime looks like: 12345.67 23456.78  (first number = seconds since boot)
+    read seconds _ < /proc/uptime
+    seconds=${seconds%.*}      # drop the decimals
+  fi
+
+  local days=$(( seconds / 86400 ))
+  local hours=$(( seconds % 86400 / 3600 ))
+  local minutes=$(( seconds % 3600 / 60 ))
+
+  if (( days > 0 )); then
+    value="${days}d ${hours}h ${minutes}m"
+  else
+    value="${hours}h ${minutes}m"
+  fi
+}
+
+info_memory() {
+  label="Memory"
+  local total used key number
+
+  if [[ $os == Darwin ]]; then
+    total=$(sysctl -n hw.memsize)            # total RAM in bytes
+    local page_size=$(sysctl -n hw.pagesize) # bytes per page (16384 on Apple Silicon)
+    local active=0 wired=0 compressed=0
+
+    # vm_stat lines look like: "Pages active:      543618."
+    # IFS=: splits each line at the colon into key and number.
+    vm_stat | while IFS=: read key number; do
+      number=${number//[^0-9]/}              # keep only the digits
+      case $key in
+        "Pages active")                 active=$number ;;
+        "Pages wired down")             wired=$number ;;
+        "Pages occupied by compressor") compressed=$number ;;
+      esac
+    done
+    used=$(( (active + wired + compressed) * page_size ))
+  else
+    local total_kb available_kb
+    # /proc/meminfo lines look like: "MemTotal:  8122336 kB"
+    while read key number _; do
+      case $key in
+        MemTotal:)     total_kb=$number ;;
+        MemAvailable:) available_kb=$number ;;
+      esac
+    done < /proc/meminfo
+    total=$(( total_kb * 1024 ))
+    used=$(( (total_kb - available_kb) * 1024 ))
+  fi
+
+  make_bar $used $total
+  local bar=$REPLY
+  to_gib $used;  local used_gib=$REPLY
+  to_gib $total; local total_gib=$REPLY
+  value="$bar  $used_gib / $total_gib GiB"
+}
+
+# ---------------------------------------------------------------------------
+# Build the logo
+# ---------------------------------------------------------------------------
+
+# Widest logo line, in characters
+logo_width=0
+for line in "${logo[@]}"; do
+  if (( ${#line} > logo_width )); then
+    logo_width=${#line}
+  fi
+done
+
+# One full colour and one darker colour per logo column.
+# column_rgb keeps the plain numbers ("244 114 182") so the reflection can dim them.
+column_full=()
+column_dark=()
+column_rgb=()
+for (( x = 0; x < logo_width; x++ )); do
+  gradient_at $x $(( logo_width - 1 ))
+  column_rgb+=( "$reply[1] $reply[2] $reply[3]" )
+  color_code
+  column_full+=( $REPLY )
+  reply=( $(( reply[1] * 50 / 100 )) $(( reply[2] * 50 / 100 )) $(( reply[3] * 50 / 100 )) )
+  color_code
+  column_dark+=( $REPLY )
+done
+
+# render_logo_line "text"  ->  coloured line in $REPLY, padded to logo_width
+render_logo_line() {
+  local line=$1 out="" char x
+  for (( x = 1; x <= logo_width; x++ )); do
+    char=${line[x]}            # the x-th character (empty past the end of the line)
+    if [[ -z $char || $char == " " ]]; then
+      out+=" "
+    elif [[ $char == "█" ]]; then
+      out+="$column_full[x]$char"
+    else
+      out+="$column_dark[x]$char"
+    fi
+  done
+  REPLY="$out$reset"
+}
+
+# render_reflection_line "text" CHAR PERCENT  ->  only the █ blocks of the line,
+# drawn with CHAR (▒ or ░) at PERCENT brightness, in $REPLY
+render_reflection_line() {
+  local line=$1 shade=$2 percent=$3 out="" char x
+  local rgb
+  for (( x = 1; x <= logo_width; x++ )); do
+    char=${line[x]}
+    if [[ $char == "█" ]]; then
+      rgb=( ${=column_rgb[x]} )             # ${=...} splits "244 114 182" into 3 numbers
+      reply=( $(( rgb[1] * percent / 100 )) $(( rgb[2] * percent / 100 )) $(( rgb[3] * percent / 100 )) )
+      color_code
+      out+="$REPLY$shade"
+    else
+      out+=" "
+    fi
+  done
+  REPLY="$out$reset"
+}
+
+# Render every logo row up front, so the reflection rows can be added below
+logo_rendered=()
+for line in "${logo[@]}"; do
+  render_logo_line "$line"
+  logo_rendered+=( "$REPLY" )
+done
+
+if [[ $reflection == true ]]; then
+  # Find the last logo row that has solid blocks (the row above the ╚═╝ shadow)
+  last_solid=0
+  for (( y = 1; y <= ${#logo}; y++ )); do
+    if [[ $logo[y] == *█* ]]; then
+      last_solid=$y
+    fi
+  done
+
+  # Mirror upwards from that row: each reflection row is dimmer than the one before.
+  # Odd rows use ▒, even rows use ░, which gives the rippled water look.
+  for (( i = 0; i < reflection_rows; i++ )); do
+    source_row=$(( last_solid - i ))
+    if (( source_row < 1 )); then
+      break
+    fi
+    if (( i % 2 == 0 )); then
+      shade="▒"
+    else
+      shade="░"
+    fi
+    render_reflection_line "$logo[source_row]" $shade $(( 45 - i * 8 ))
+    logo_rendered+=( "$REPLY" )
+  done
+fi
+
+# ---------------------------------------------------------------------------
+# Build the info lines
+# ---------------------------------------------------------------------------
+
+info_lines=()
+
+if [[ $show_title == true ]]; then
+  title="$USERNAME@${HOST%%.*}"
+  gradient_at 0 1
+  color_code
+  info_lines+=( "$bold$REPLY$title$reset" )
+
+  underline=""
+  for (( x = 0; x < ${#title}; x++ )); do
+    underline+="─"
+  done
+  info_lines+=( "$dim$underline$reset" )
+fi
+
+index=0
+for module in $info_modules; do
+  # $+functions[name] is 1 if a function with that name exists
+  if (( ! $+functions[info_$module] )); then
+    continue
+  fi
+
+  info_$module                                  # sets $label and $value
+  if [[ -z $value ]]; then                      # nothing to show on this machine
+    continue
+  fi
+  gradient_at $index $(( ${#info_modules} - 1 ))     # label colour follows the gradient downwards
+  color_code
+  printf -v padded_label "%-10s" $label         # %-10s = pad to 10 characters, left-aligned
+  info_lines+=( "$bold$REPLY$padded_label$reset$value" )
+  index=$(( index + 1 ))
+done
+
+# ---------------------------------------------------------------------------
+# Print logo and info side by side
+# ---------------------------------------------------------------------------
+
+rows=${#logo_rendered}
+if (( ${#info_lines} > rows )); then
+  rows=${#info_lines}
+fi
+
+print
+for (( row = 1; row <= rows; row++ )); do
+  logo_part=$logo_rendered[row]
+  if [[ -z $logo_part ]]; then                   # below the logo: fill with spaces
+    printf -v logo_part "%*s" $logo_width ""     # %*s = that many spaces
+  fi
+  print -r -- "  $logo_part   $info_lines[row]"   # -r = print as-is, -- = end of options
+done
+print
